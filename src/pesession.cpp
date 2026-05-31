@@ -1,8 +1,11 @@
 #include "pesession/pesession.hpp"
 #include "pesession/profile.hpp"
 
+#include "file_view.h"
+
 #include <nlohmann/json.hpp>
 #include <miniz.h>
+#include <libdeflate.h>
 #include <nrbf/nrbf.hpp>
 
 #include <algorithm>
@@ -23,16 +26,29 @@ namespace {
 constexpr size_t kMaxExtractBytes = 2ull * 1024ull * 1024ull * 1024ull;  // 2 GiB per entry
 constexpr int    kMaxPlansPerItem = 8192;
 
+// Member order matters: `view` must outlive `z` because miniz keeps
+// a pointer into the mapped pages for the lifetime of the archive.
 struct ZipHandle {
+    FileView       view;
     mz_zip_archive z{};
-    bool open = false;
-    explicit ZipHandle(const std::string& path) {
-        if (mz_zip_reader_init_file(&z, path.c_str(), 0)) {
+    bool           open = false;
+    explicit ZipHandle(const std::string& path)
+        : view(path) {
+        if (!view.empty() &&
+            mz_zip_reader_init_mem(&z, view.data(), view.size(), 0)) {
             open = true;
         }
     }
     ~ZipHandle() { if (open) mz_zip_reader_end(&z); }
+    ZipHandle(const ZipHandle&)            = delete;
+    ZipHandle& operator=(const ZipHandle&) = delete;
+    ZipHandle(ZipHandle&&)                 = delete;
+    ZipHandle& operator=(ZipHandle&&)      = delete;
 };
+
+// PKZIP DEFLATE method code. miniz reports it as a raw int with no
+// header constant of its own.
+constexpr int kZipMethodDeflate = 8;
 
 std::string extract_entry(mz_zip_archive& zip, const char* name) {
     PE_ZONE_N("pesession::extract_entry");
@@ -49,12 +65,48 @@ std::string extract_entry(mz_zip_archive& zip, const char* name) {
                              std::to_string(kMaxExtractBytes / (1024ull * 1024ull)) +
                              " MiB extraction cap");
     }
-    std::string buf;
-    buf.resize(static_cast<size_t>(st.m_uncomp_size));
-    if (!mz_zip_reader_extract_to_mem(&zip, idx, buf.data(), buf.size(), 0)) {
-        throw PeSessionError(std::string("Inflate failed for ") + name);
+    std::string out;
+    out.resize(static_cast<size_t>(st.m_uncomp_size));
+
+    if (st.m_method != kZipMethodDeflate) {
+        // STORE plus any other supported method falls back to miniz.
+        // Unsupported methods (BZIP2, LZMA) error out inside miniz.
+        if (!mz_zip_reader_extract_to_mem(&zip, idx, out.data(),
+                                          out.size(), 0)) {
+            throw PeSessionError(std::string("Read failed for ") + name);
+        }
+        return out;
     }
-    return buf;
+
+    // libdeflate inflate is ~2 – 3× faster than miniz on x86 and is
+    // the dominant component of click-to-plan wall on large items.
+    PE_ZONE_N("pesession::extract_entry:libdeflate");
+    std::string comp;
+    comp.resize(static_cast<size_t>(st.m_comp_size));
+    if (!mz_zip_reader_extract_to_mem(&zip, idx, comp.data(), comp.size(),
+                                      MZ_ZIP_FLAG_COMPRESSED_DATA)) {
+        throw PeSessionError(std::string("Read of compressed data failed "
+                                         "for ") + name);
+    }
+    libdeflate_decompressor* d = libdeflate_alloc_decompressor();
+    if (!d) {
+        throw PeSessionError("libdeflate: decompressor alloc failed");
+    }
+    size_t actual_out = 0;
+    libdeflate_result rc = libdeflate_deflate_decompress(
+        d, comp.data(), comp.size(),
+        out.data(), out.size(), &actual_out);
+    libdeflate_free_decompressor(d);
+    if (rc != LIBDEFLATE_SUCCESS) {
+        throw PeSessionError(std::string("libdeflate inflate failed for ")
+                             + name + " (rc=" + std::to_string(rc) + ")");
+    }
+    if (actual_out != out.size()) {
+        // Some pkzip writers pad m_uncomp_size; trust the inflate
+        // output length instead.
+        out.resize(actual_out);
+    }
+    return out;
 }
 
 std::vector<std::string_view> extract_showplan_blocks(std::string_view blob) {

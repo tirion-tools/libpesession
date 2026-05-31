@@ -60,6 +60,20 @@ if(NOT TARGET nlohmann_json::nlohmann_json)
     FetchContent_MakeAvailable(json)
 endif()
 
+# libdeflate runs the actual DEFLATE inflate for .queryanalysis blobs.
+# miniz stays as the zip-format reader.
+if(NOT TARGET libdeflate::libdeflate_static)
+    set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE INTERNAL "")
+    set(LIBDEFLATE_BUILD_TESTS      OFF CACHE INTERNAL "")
+    set(LIBDEFLATE_BUILD_GZIP       OFF CACHE INTERNAL "")
+    FetchContent_Declare(libdeflate
+        GIT_REPOSITORY https://github.com/ebiggers/libdeflate.git
+        GIT_TAG v1.22
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(libdeflate)
+endif()
+
 # miniz comes from libosession's vendored copy. Reuse the existing
 # target rather than defining a second.
 if(NOT TARGET miniz)
@@ -73,6 +87,7 @@ endif()
 add_library(pesession STATIC
     src/pesession.cpp
     src/pesession_to_osession.cpp
+    src/file_view.cpp
 )
 add_library(pesession::pesession ALIAS pesession)
 
@@ -89,6 +104,7 @@ target_link_libraries(pesession
         nrbf::nrbf
         nlohmann_json::nlohmann_json
         miniz
+        libdeflate::libdeflate_static
 )
 target_compile_features(pesession PUBLIC cxx_std_17)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -103,6 +119,11 @@ if(PESESSION_BUILD_TESTS)
     add_executable(pesession_smoke tests/test_smoke.cpp)
     target_link_libraries(pesession_smoke PRIVATE pesession)
     add_test(NAME pesession_smoke COMMAND pesession_smoke)
+
+    # Not wired to ctest. Run manually with a .pesession + file_number
+    # to capture extract / phase-1 / phase-2 timings on one item.
+    add_executable(bench_single_item tests/bench_single_item.cpp)
+    target_link_libraries(bench_single_item PRIVATE pesession)
 endif()
 
 if(PESESSION_INSTALL)
