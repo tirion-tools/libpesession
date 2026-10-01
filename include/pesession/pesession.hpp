@@ -19,6 +19,7 @@ struct PeSessionMeta {
     std::string login;
     std::string created_utc;
     std::string total_time;     // "HH:MM:SS.sss"
+    std::string comments;
     int64_t actual_rows = 0;
     char plan_type = '?';       // 'E' = estimated, 'A' = actual
     int xml_block_count = 0;    // distinct <ShowPlanXML> blocks observed
@@ -96,11 +97,15 @@ struct TraceMetrics {
     int64_t reads = 0;
     int64_t writes = 0;
     int64_t row_count = 0;
-    // .NET DateTime raw 64-bit bits (Ticks since year-1 + Kind in the
-    // top 2 bits). 0 means unknown. Helper conversions live next to
-    // the statement-table rendering in panels.cpp.
+    // Canonical StartTimeUtc / EndTimeUtc raw .NET DateTime bits:
+    // lower 62 bits are ticks since year 1, upper 2 are Kind. 0 = unknown.
+    // Used for correlation and ordering, independently of the display clock.
     uint64_t start_dt_raw = 0;
     uint64_t end_dt_raw   = 0;
+    // Original inherited TraceRow StartTime / EndTime, without timezone
+    // reinterpretation. Display these when available; 0 = not captured.
+    uint64_t captured_start_dt_raw = 0;
+    uint64_t captured_end_dt_raw = 0;
     // TraceRowEx provenance. nest_level=1 is the outer batch,
     // 2+ inside an EXEC'd sproc.
     std::string object_name;
@@ -111,6 +116,13 @@ struct TraceMetrics {
     // Statement text from the trace. EXEC dispatchers without their
     // own ShowPlanXML show up only here.
     std::string text;
+    int64_t trace_id = -1;
+    int handle_sequence_id = -1;
+    int64_t offset_end_bytes = 0;
+    // Capture scope for completion-order parent reconstruction.
+    int64_t session_id = -1;
+    int request_id = -1;
+    int trace_server_id = -1;
 };
 
 struct WaitEntry {
@@ -122,18 +134,22 @@ struct WaitEntry {
     std::string parent_plan_handle_hex;
 };
 
+struct PlanMetadata {
+    std::string plan_handle_hex;
+    int handle_sequence_id = -1;
+    int nest_level = 0;
+};
+
 // Full extraction of one session item's .queryanalysis NRBF stream.
-// Captures TraceRowEx (per-statement metrics in trace order),
-// QueryStats (UDF + plan-handle keyed extras), WaitAggregate (per
-// statement, in the order they appear), and PlanData→PlanHandle order
-// (for PlanHandle-based matching to plan statements).
+// Trace rows retain object encounter order and original IDs; consumers use
+// IDs for completion ordering, not the physical order of NRBF definitions.
 struct SessionTraceData {
     std::vector<TraceMetrics> traces;         // one per TraceRowEx, in document order
     std::vector<TraceMetrics> stats;          // one per QueryStats
     std::vector<WaitEntry>    waits;          // session-level (TBD: per-stmt split)
-    // PlanHandle hex per PlanData instance, in document order (positionally
-    // mirrors statements that came out of the embedded ShowPlanXML scan).
-    std::vector<std::string>  plan_handles;
+    // Parallel to scan_showplan_blocks(), resolved through PlanData's actual
+    // QueryPlan string reference. Unproven/missing associations stay default.
+    std::vector<PlanMetadata> plans;
 };
 
 // Parses the .queryanalysis entry's NRBF payload (silently returns an

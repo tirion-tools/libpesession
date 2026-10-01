@@ -155,6 +155,7 @@ PeSessionMeta meta_from_json(const nlohmann::json& it) {
     m.login         = opt_string(it, "Login");
     m.created_utc   = opt_string(it, "CreationDateUtc");
     m.total_time    = opt_string(it, "TotalTime");
+    m.comments      = opt_string(it, "Comments");
     m.actual_rows   = opt_int(it, "ActualRows");
     m.plan_type     = plan_type_char(opt_string(it, "PlanType"));
     return m;
@@ -327,7 +328,8 @@ public:
         Kind kind = Kind::Other;
         TraceMetrics m;
         WaitEntry    w;
-        std::string  plan_handle_hex;
+        int32_t plan_handle_id = 0;
+        int32_t query_plan_id = 0;
         int32_t      pending_wait_type_id = 0;   // unresolved at member-time
         // Same deferred-resolution model as wait types: ObjectName
         // sometimes references a StringObject that streams later.
@@ -343,12 +345,15 @@ public:
         if      (d.name.find(".Trace.TraceRowEx") != std::string::npos ||
                  d.name.find(".Trace.TraceRow")   != std::string::npos)
             f.kind = Kind::TraceRow;
-        else if (d.name == "Intercerve.SqlServer.Plans.QueryStats")
+        else if (d.name.find(".Plans.QueryStats") != std::string::npos &&
+                 d.name.find('[') == std::string::npos)
             f.kind = Kind::QueryStats;
-        else if (d.name == "Intercerve.SqlServer.XEvents.WaitAggregate")
+        else if (d.name.find(".XEvents.WaitAggregate") != std::string::npos &&
+                 d.name.find('[') == std::string::npos)
             f.kind = Kind::WaitAggregate;
         else if (d.name.find(".Plans.PlanData") != std::string::npos &&
-                 d.name.find("+") == std::string::npos)
+                 d.name.find('+') == std::string::npos &&
+                 d.name.find('[') == std::string::npos)
             f.kind = Kind::PlanData;
         stack_.push_back(std::move(f));
         return true;
@@ -358,7 +363,11 @@ public:
         current_member_ = m.name;
         if (stack_.empty()) return;
         Frame& top = stack_.back();
-        if (top.kind == Kind::Other || top.kind == Kind::PlanData) return;
+        if (top.kind == Kind::Other) return;
+        if (m.name == "_QueryPlan" && top.kind == Kind::PlanData) {
+            top.query_plan_id = v.object_id;
+            return;
+        }
 
         // Decode .NET's "<Field>k__BackingField" wrapper once per member;
         // doing it inside each field comparison shows up as the trace-
@@ -369,11 +378,25 @@ public:
             return;
         std::string_view f(m.name);
         f = f.substr(open + 1, close - open - 1);
+        if (f == "PlanHandle") {
+            top.plan_handle_id = v.object_id;
+            return;
+        }
+        if (f == "HandleSequenceID") {
+            top.m.handle_sequence_id = static_cast<int>(v.i);
+            return;
+        }
 
         switch (top.kind) {
         case Kind::TraceRow:
-            if      (f == "Duration")  top.m.duration_us = v.i;
-            else if (f == "Cpu")       top.m.cpu_us      = v.i;
+            if      (f == "ID")        top.m.trace_id = v.i;
+            else if (f == "Spid")      top.m.session_id = v.i;
+            else if (f == "RequestID") top.m.request_id = static_cast<int>(v.i);
+            else if (f == "TraceServerID") top.m.trace_server_id = static_cast<int>(v.i);
+            // TraceRow stores milliseconds (HybridStatement passes Duration
+            // directly to TimeSpan.FromMilliseconds); expose canonical us.
+            else if (f == "Duration")  top.m.duration_us = v.i * 1000;
+            else if (f == "Cpu")       top.m.cpu_us      = v.i * 1000;
             else if (f == "Reads")     top.m.reads       = v.i;
             else if (f == "Writes")    top.m.writes      = v.i;
             else if (f == "RowCounts") top.m.row_count   = v.i;
@@ -384,6 +407,14 @@ public:
             else if (f == "EndTimeUtc" &&
                      v.kind == nrbf::Value::Kind::DateTime) {
                 top.m.end_dt_raw = v.u;
+            }
+            else if (f == "StartTime" &&
+                     v.kind == nrbf::Value::Kind::DateTime) {
+                top.m.captured_start_dt_raw = v.u;
+            }
+            else if (f == "EndTime" &&
+                     v.kind == nrbf::Value::Kind::DateTime) {
+                top.m.captured_end_dt_raw = v.u;
             }
             // ObjectName may stream inline or as a forward ObjectRef into
             // the shared string dictionary; both paths resolve here.
@@ -398,6 +429,8 @@ public:
             else if (f == "NestLevel")  top.m.nest_level  = static_cast<int32_t>(v.i);
             else if (f == "LineNumber") top.m.line_number = static_cast<int32_t>(v.i);
             else if (f == "Offset")     top.m.offset_bytes = v.i;
+            else if (f == "OffsetEnd" || f == "StatementEndOffset")
+                top.m.offset_end_bytes = v.i;
             else if (f == "TextData") {
                 top.m.text = resolve_string(v);
                 if (top.m.text.empty() &&
@@ -427,40 +460,37 @@ public:
                 top.w.total_signal_ms = v.i;
             }
             break;
+        case Kind::PlanData:
+            if (f == "NestLevel") top.m.nest_level = static_cast<int>(v.i);
+            break;
         default: break;
         }
     }
 
-    bool enter_primitive_array(int32_t, nrbf::PrimitiveType pt,
+    bool enter_primitive_array(int32_t id, nrbf::PrimitiveType pt,
                                int32_t len) override {
-        if (pt == nrbf::PrimitiveType::Byte &&
-            (current_member_.find("PlanHandle") != std::string::npos ||
-             current_member_.find("SqlHandle")  != std::string::npos)) {
-            byte_buf_.clear();
-            byte_buf_.reserve(static_cast<size_t>(std::max(0, len)));
-            collecting_bytes_ = true;
-            return true;
-        }
-        return false;
+        // SQL Server plan handles are 64 bytes. Keep small byte arrays by
+        // object ID because a member can forward-reference an array emitted
+        // long after its owning TraceRow/PlanData has exited.
+        collecting_bytes_ = pt == nrbf::PrimitiveType::Byte && len <= 128;
+        if (!collecting_bytes_) return false;
+        byte_buf_.clear();
+        byte_buf_.reserve(static_cast<size_t>(std::max(0, len)));
+        if (!stack_.empty() &&
+            current_member_.find("PlanHandle") != std::string_view::npos &&
+            stack_.back().plan_handle_id == 0)
+            stack_.back().plan_handle_id = id;
+        return true;
     }
 
     void primitive_array_value(int32_t, const nrbf::Value& v) override {
         if (collecting_bytes_) byte_buf_.push_back(static_cast<uint8_t>(v.u));
     }
 
-    void exit_primitive_array(int32_t) override {
+    void exit_primitive_array(int32_t id) override {
         if (!collecting_bytes_) return;
         collecting_bytes_ = false;
-        if (stack_.empty()) { byte_buf_.clear(); return; }
-        bool is_plan = current_member_.find("PlanHandle") != std::string::npos;
-        if (is_plan) {
-            std::string hex = bytes_to_hex(byte_buf_);
-            Frame& top = stack_.back();
-            top.m.plan_handle_hex = hex;
-            if (top.kind == Kind::PlanData) {
-                top.plan_handle_hex = std::move(hex);
-            }
-        }
+        byte_arrays_.emplace(id, bytes_to_hex(byte_buf_));
         byte_buf_.clear();
     }
 
@@ -475,6 +505,7 @@ public:
                 if (out.traces.empty() && observed_max_array_len_ > 0)
                     out.traces.reserve(observed_max_array_len_);
                 out.traces.push_back(f.m);
+                trace_handle_ids_.push_back(f.plan_handle_id);
                 if (f.pending_object_name_id != 0) {
                     pending_trace_object_names_.emplace_back(
                         idx, f.pending_object_name_id);
@@ -485,30 +516,34 @@ public:
                 }
             }
             break;
-        case Kind::QueryStats:    out.stats.push_back(f.m); break;
+        case Kind::QueryStats:
+            out.stats.push_back(std::move(f.m));
+            stats_handle_ids_.push_back(f.plan_handle_id);
+            break;
         case Kind::WaitAggregate: {
             // Tag the wait with the nearest enclosing PlanHandle (from a
             // QueryStats or PlanData frame). Empty when the WaitAggregate
             // is at session scope.
             for (auto it = stack_.rbegin(); it != stack_.rend(); ++it) {
-                if (it->kind == Kind::QueryStats && !it->m.plan_handle_hex.empty()) {
-                    f.w.parent_plan_handle_hex = it->m.plan_handle_hex;
-                    break;
-                }
-                if (it->kind == Kind::PlanData && !it->plan_handle_hex.empty()) {
-                    f.w.parent_plan_handle_hex = it->plan_handle_hex;
+                if (it->kind == Kind::QueryStats || it->kind == Kind::PlanData) {
+                    f.plan_handle_id = it->plan_handle_id;
                     break;
                 }
             }
             size_t idx = out.waits.size();
             out.waits.push_back(f.w);
+            wait_handle_ids_.push_back(f.plan_handle_id);
             if (f.pending_wait_type_id != 0) {
                 pending_wait_strings_.emplace_back(idx,
                                                    f.pending_wait_type_id);
             }
             break;
         }
-        case Kind::PlanData:      out.plan_handles.push_back(f.plan_handle_hex); break;
+        case Kind::PlanData:
+            plan_records_.push_back({{std::move(f.m.plan_handle_hex),
+                f.m.handle_sequence_id, f.m.nest_level},
+                f.plan_handle_id, f.query_plan_id});
+            break;
         default: break;
         }
     }
@@ -558,6 +593,44 @@ public:
         return true;
     }
 
+    void finish(std::string_view blob) {
+        const auto handle = [this](int32_t id) -> std::string {
+            const auto it = byte_arrays_.find(id);
+            return it == byte_arrays_.end() ? std::string{} : it->second;
+        };
+        for (size_t i = 0; i < out.traces.size(); ++i)
+            out.traces[i].plan_handle_hex = handle(trace_handle_ids_[i]);
+        for (size_t i = 0; i < out.stats.size(); ++i)
+            out.stats[i].plan_handle_hex = handle(stats_handle_ids_[i]);
+        for (size_t i = 0; i < out.waits.size(); ++i)
+            out.waits[i].parent_plan_handle_hex = handle(wait_handle_ids_[i]);
+        const auto blocks = extract_showplan_blocks(blob);
+        out.plans.resize(blocks.size());
+        std::vector<bool> assigned(blocks.size(), false);
+        for (auto& record : plan_records_) {
+            const auto text = strings_.find(record.query_plan_id);
+            if (text == strings_.end()) continue;
+            record.metadata.plan_handle_hex = handle(record.plan_handle_id);
+            for (size_t i = 0; i < blocks.size(); ++i) {
+                // Both views point into the same NRBF input. This proves
+                // ownership without assuming list/definition order.
+                if (blocks[i].data() < text->second.data() ||
+                    blocks[i].data() + blocks[i].size() >
+                        text->second.data() + text->second.size()) continue;
+                if (assigned[i]) {
+                    const auto& old = out.plans[i];
+                    if (old.plan_handle_hex != record.metadata.plan_handle_hex ||
+                        old.handle_sequence_id != record.metadata.handle_sequence_id ||
+                        old.nest_level != record.metadata.nest_level)
+                        out.plans[i] = {};
+                } else {
+                    out.plans[i] = record.metadata;
+                    assigned[i] = true;
+                }
+            }
+        }
+    }
+
 private:
     std::string resolve_string(const nrbf::Value& v) const {
         if (!v.s.empty()) return v.s;
@@ -576,6 +649,14 @@ private:
     bool               collecting_bytes_ = false;
     std::vector<uint8_t> byte_buf_;
     // Views into the parse-input blob; copy to owned only at resolve.
+    struct PlanRecord {
+        PlanMetadata metadata;
+        int32_t plan_handle_id = 0;
+        int32_t query_plan_id = 0;
+    };
+    std::vector<PlanRecord> plan_records_;
+    std::unordered_map<int32_t, std::string> byte_arrays_;
+    std::vector<int32_t> trace_handle_ids_, stats_handle_ids_, wait_handle_ids_;
     std::unordered_map<int32_t, std::string_view> strings_;
     // (out.waits index, pending StringObject id) tuples. patched as
     // the matching StringObject records stream in. Forward references
@@ -620,7 +701,8 @@ SessionTraceData read_pesession_traces(const std::string& path, int file_number)
     catch (const PeSessionError&) { return {}; }
     TraceVisitor v;
     try { nrbf::parse(blob, v); }
-    catch (const nrbf::ParseError&) { return std::move(v.out); }
+    catch (const nrbf::ParseError&) {}
+    v.finish(blob);
     return std::move(v.out);
 }
 
@@ -687,7 +769,10 @@ std::unique_ptr<showplan::Plan> read_pesession_item(const std::string& path,
                 merged->server_version = std::move(p.server_version);
             if (merged->build.empty())
                 merged->build = std::move(p.build);
+            const int base = static_cast<int>(merged->statements.size());
             for (auto& s : p.statements) {
+                if (s.parent_statement_index >= 0)
+                    s.parent_statement_index += base;
                 merged->statements.push_back(std::move(s));
             }
             any_ok = true;
@@ -953,6 +1038,7 @@ PeSessionItemPayload parse_pesession_queryanalysis(std::string_view blob) {
     } catch (const nrbf::ParseError&) {
         // Per-visitor contract: swallow parse errors, keep what was captured.
     }
+    trace.finish(blob);
     out.traces            = std::move(trace.out);
     out.connection_params = std::move(conn.result);
     out.batch_text        = std::move(batch.result);

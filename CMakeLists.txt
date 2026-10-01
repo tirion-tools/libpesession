@@ -117,7 +117,7 @@ endif()
 if(PESESSION_BUILD_TESTS)
     enable_testing()
     add_executable(pesession_smoke tests/test_smoke.cpp)
-    target_link_libraries(pesession_smoke PRIVATE pesession)
+    target_link_libraries(pesession_smoke PRIVATE pesession miniz)
     add_test(NAME pesession_smoke COMMAND pesession_smoke)
 
     # Not wired to ctest. Run manually with a .pesession + file_number

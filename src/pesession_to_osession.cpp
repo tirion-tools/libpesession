@@ -4,6 +4,9 @@
 #include <osession/osession.hpp>
 #include <showplan/showplan.hpp>
 
+#include <algorithm>
+#include <map>
+#include <tuple>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -97,18 +100,11 @@ std::string blank_attr(std::string_view xml, std::string_view name) {
     return out;
 }
 
-// Trims trailing ASCII whitespace. TraceRowEx.TextData and
-// StmtSimple/@StatementText come from the same SQL source but
-// SQL Server's trace stream sometimes carries one extra trailing
-// tab/CR/LF that the showplan stripper drops. a byte-exact match
-// fails on that alone.
-std::string rtrim_copy(const std::string& s) {
-    size_t e = s.size();
-    while (e > 0 && (s[e-1] == ' '  || s[e-1] == '\t' ||
-                     s[e-1] == '\r' || s[e-1] == '\n')) {
-        --e;
-    }
-    return s.substr(0, e);
+std::string_view trim_text(std::string_view s) {
+    const auto begin = s.find_first_not_of(" \t\r\n");
+    if (begin == std::string_view::npos) return {};
+    const auto end = s.find_last_not_of(" \t\r\n");
+    return s.substr(begin, end - begin + 1);
 }
 
 std::string normalize_plan_xml(std::string_view xml) {
@@ -126,6 +122,109 @@ std::string normalize_plan_xml(std::string_view xml) {
 }
 
 }  // namespace
+
+int match_trace_to_plan(const TraceMatchKey& trace,
+                        const std::vector<PlanMatchCandidate>& candidates) {
+    const auto text = trim_text(trace.text);
+    if (text.empty()) return -1;
+    int best = -1;
+    int best_score = -1;
+    bool ambiguous = false;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const auto& candidate = candidates[i];
+        if (!candidate.statement) continue;
+        const auto& statement = *candidate.statement;
+        if (trim_text(statement.text) != text) continue;
+        int score = 0;
+        if (trace.object_id != 0 && statement.parent_object_id != 0) {
+            if (trace.object_id != statement.parent_object_id) continue;
+            score += 8;
+        }
+        if (trace.offset_bytes >= 0 && statement.statement_start_offset >= 0) {
+            if (trace.offset_bytes != statement.statement_start_offset) continue;
+            score += 4;
+        }
+        if (candidate.metadata) {
+            const auto& metadata = *candidate.metadata;
+            if (!trace.plan_handle_hex.empty() && !metadata.plan_handle_hex.empty()) {
+                if (trace.plan_handle_hex != metadata.plan_handle_hex) continue;
+                score += 16;
+            }
+            if (trace.handle_sequence_id != -1 && metadata.handle_sequence_id != -1) {
+                if (trace.handle_sequence_id != metadata.handle_sequence_id) continue;
+                score += 32;
+            }
+            // Nest level is corroborating evidence only: one XML may also
+            // contain nested module statements at deeper execution levels.
+            if (trace.nest_level >= 0 && metadata.nest_level > 0 &&
+                trace.nest_level == metadata.nest_level) ++score;
+        }
+        if (score > best_score) {
+            best = static_cast<int>(i);
+            best_score = score;
+            ambiguous = false;
+        } else if (score == best_score) {
+            ambiguous = true;
+        }
+    }
+    return ambiguous ? -1 : best;
+}
+
+std::vector<int> trace_parent_indices(const std::vector<TraceMetrics>& traces) {
+    std::vector<int> parents(traces.size(), -1);
+    using Scope = std::tuple<int, int64_t, int>;
+    std::map<Scope, std::vector<int>> scopes;
+    for (size_t i = 0; i < traces.size(); ++i) {
+        const auto& trace = traces[i];
+        scopes[{trace.trace_server_id, trace.session_id, trace.request_id}]
+            .push_back(static_cast<int>(i));
+    }
+    constexpr uint64_t ticks_mask = (uint64_t{1} << 62) - 1;
+    for (auto& entry : scopes) {
+        auto& order = entry.second;
+        const bool have_ids = std::all_of(order.begin(), order.end(),
+            [&](int i) { return traces[i].trace_id >= 0; });
+        if (!have_ids && !std::all_of(order.begin(), order.end(),
+            [&](int i) { return (traces[i].end_dt_raw & ticks_mask) != 0; }))
+            continue;
+        const auto completion = [&](int i) -> uint64_t {
+            return have_ids ? static_cast<uint64_t>(traces[i].trace_id) :
+                              traces[i].end_dt_raw & ticks_mask;
+        };
+        std::sort(order.begin(), order.end(),
+            [&](int a, int b) { return completion(a) < completion(b); });
+        if (std::adjacent_find(order.begin(), order.end(),
+            [&](int a, int b) { return completion(a) == completion(b); }) != order.end())
+            continue;
+        std::vector<int> ancestors;
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            const int index = *it;
+            const auto& child = traces[index];
+            while (!ancestors.empty() &&
+                   traces[ancestors.back()].nest_level >= child.nest_level)
+                ancestors.pop_back();
+            if (!ancestors.empty()) {
+                const int parent_index = ancestors.back();
+                if (have_ids) {
+                    // Native trace parenting uses captured completion IDs and
+                    // nesting, not timestamp containment. Captured child end
+                    // times can exceed their enclosing EXEC's end time.
+                    parents[index] = parent_index;
+                } else {
+                    const auto& parent = traces[parent_index];
+                    const uint64_t cs = child.start_dt_raw & ticks_mask;
+                    const uint64_t ce = child.end_dt_raw & ticks_mask;
+                    const uint64_t ps = parent.start_dt_raw & ticks_mask;
+                    const uint64_t pe = parent.end_dt_raw & ticks_mask;
+                    if (!(cs && ps && cs < ps) && !(ce && pe && ce > pe))
+                        parents[index] = parent_index;
+                }
+            }
+            ancestors.push_back(index);
+        }
+    }
+    return parents;
+}
 
 ConvertReport convert_pesession_to_osession(const std::string& in_path,
                                             const std::string& out_path) {
@@ -162,6 +261,7 @@ ConvertReport convert_pesession_to_osession(const std::string& in_path,
             im.login       = meta.login;
             im.created_utc = meta.created_utc;
             im.total_time  = meta.total_time;
+            im.comments    = std::move(meta.comments);
             im.actual_rows = meta.actual_rows;
             im.plan_type   = meta.plan_type;
             // One pass over the blob for every artefact, vs five extracts before.
@@ -198,225 +298,168 @@ ConvertReport convert_pesession_to_osession(const std::string& in_path,
             // so the grid matches what SQL Sentry shows.
             auto& td = payload.traces;
 
-            // Walk plan blocks: persist plans + snapshots, then
-            // index each StmtSimple by (parent_object_id,
-            // statement_text) so traces below can attach a plan_id.
-            // Pesession traces emitted by SQL Sentry's older trace
-            // engine carry no PlanHandle on the trace row, so text-
-            // match is the only join key that survives.
-            struct PlanRef {
-                int64_t plan_id = 0;
-                int64_t parent_object_id = 0;
-            };
-            std::unordered_map<std::string, PlanRef> text_to_plan;
-            int snapshot_idx = 0;
-            for (auto& xml : blocks) {
-                std::string normalized = normalize_plan_xml(xml);
-                int64_t plan_id = 0;
-                try { plan_id = out.add_plan(normalized); }
-                catch (const std::exception&) { continue; }
+            // Preserve each XML and its parsed statement slots independently
+            // of shape deduplication. Matching never chooses a same-text plan
+            // just because it appeared first (or last) in the archive.
+            std::vector<showplan::Plan> parsed(blocks.size());
+            std::vector<int64_t> plan_ids(blocks.size());
+            std::vector<PlanMatchCandidate> candidates;
+            for (size_t b = 0; b < blocks.size(); ++b) {
+                const auto& xml = blocks[b];
+                plan_ids[b] = out.add_plan(normalize_plan_xml(xml));
+                osession::PlanSnapshot snap;
+                snap.item = meta.file_number;
+                snap.snapshot_idx = static_cast<int>(b);
+                snap.plan_id = plan_ids[b];
+                out.add_plan_snapshot(snap, xml);
                 ++rep.blocks;
-
                 try {
-                    osession::PlanSnapshot snap;
-                    snap.item         = meta.file_number;
-                    snap.snapshot_idx = snapshot_idx++;
-                    snap.plan_id      = plan_id;
-                    out.add_plan_snapshot(snap, xml);
-                } catch (const std::exception&) {}
-
-                try {
-                    auto plan = showplan::parse_xml(xml);
-                    for (auto& s : plan.statements) {
-                        if (s.text.empty()) continue;
-                        PlanRef r;
-                        r.plan_id = plan_id;
-                        r.parent_object_id = s.parent_object_id;
-                        text_to_plan[rtrim_copy(s.text)] = r;
-                    }
+                    parsed[b] = showplan::parse_xml(xml);
+                    for (size_t s = 0; s < parsed[b].statements.size(); ++s)
+                        candidates.push_back({&parsed[b].statements[s],
+                            b < td.plans.size() ? &td.plans[b] : nullptr,
+                            static_cast<int>(b), static_cast<int>(s)});
                 } catch (const showplan::ParseError&) {}
             }
 
-            // Statements: dedupe by (text, plan_handle_hex,
-            // offset_bytes) so a batch that re-executes the same
-            // statement millions of times (loops, cursors, sproc
-            // dispatchers) collapses to one row per logical
-            // statement. trace_to_stmt_id maps each trace position
-            // to its assigned statement_id so the trace_events +
-            // wait loops below FK correctly.
-            std::vector<int> trace_to_stmt_id(td.traces.size(), -1);
-            int statements_written = 0;
-            if (!td.traces.empty()) {
-                struct Key {
-                    std::string text;
-                    std::string plan_handle_hex;
-                    int64_t offset_bytes;
-                    bool operator==(const Key& o) const {
-                        return text == o.text &&
-                               plan_handle_hex == o.plan_handle_hex &&
-                               offset_bytes == o.offset_bytes;
-                    }
-                };
-                struct KeyHash {
-                    size_t operator()(const Key& k) const {
-                        size_t h = std::hash<std::string>{}(k.text);
-                        h ^= std::hash<std::string>{}(k.plan_handle_hex) +
-                             0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-                        h ^= std::hash<int64_t>{}(k.offset_bytes) +
-                             0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-                        return h;
-                    }
-                };
-                std::unordered_map<Key, int, KeyHash> id_by_key;
-                id_by_key.reserve(td.traces.size() / 4 + 16);
-                std::vector<size_t> first_trace_for_id;
-                first_trace_for_id.reserve(id_by_key.bucket_count());
-                for (size_t i = 0; i < td.traces.size(); ++i) {
-                    const auto& m = td.traces[i];
-                    Key k{m.text, m.plan_handle_hex, m.offset_bytes};
-                    auto it = id_by_key.find(k);
-                    int sid;
-                    if (it == id_by_key.end()) {
-                        sid = static_cast<int>(id_by_key.size());
-                        id_by_key.emplace(std::move(k), sid);
-                        first_trace_for_id.push_back(i);
-                    } else {
-                        sid = it->second;
-                    }
-                    trace_to_stmt_id[i] = sid;
-                }
-                for (int sid = 0;
-                     sid < static_cast<int>(first_trace_for_id.size());
-                     ++sid) {
-                    const auto& m = td.traces[first_trace_for_id[sid]];
-                    osession::Statement st;
-                    st.item             = meta.file_number;
-                    st.statement_id     = sid;
-                    st.text             = m.text;
-                    st.object_name      = m.object_name;
-                    st.nest_level       = m.nest_level;
-                    st.line_number      = m.line_number;
-                    st.source_offset    = m.offset_bytes;
-                    auto pit = text_to_plan.find(rtrim_copy(m.text));
-                    if (pit != text_to_plan.end()) {
-                        st.plan_id          = pit->second.plan_id;
-                        st.parent_object_id = pit->second.parent_object_id;
-                    }
-                    out.add_statement(st);
-                    ++rep.statements;
-                    ++statements_written;
-                }
-            } else {
-                // Estimated-plan pesessions have no trace events;
-                // fall back to one statements-row per parsed
-                // StmtSimple so the grid still shows something.
-                // Plans were already persisted in the walk above;
-                // re-parse to recover statement ordering and look
-                // up the existing plan_id via text_to_plan.
-                int stmt_idx = 0;
-                for (auto& xml : blocks) {
-                    try {
-                        auto plan = showplan::parse_xml(xml);
-                        for (auto& s : plan.statements) {
-                            osession::Statement st;
-                            st.item             = meta.file_number;
-                            st.statement_id     = stmt_idx++;
-                            st.text             = s.text;
-                            auto pit = text_to_plan.find(rtrim_copy(s.text));
-                            if (pit != text_to_plan.end()) {
-                                st.plan_id = pit->second.plan_id;
-                            }
-                            st.parent_object_id = s.parent_object_id;
-                            out.add_statement(st);
-                            ++rep.statements;
-                            ++statements_written;
-                        }
-                    } catch (...) {}
-                }
-            }
-
-            try {
-                auto rt = read_pesession_runtime(in_path, meta.file_number);
-                for (size_t i = 0;
-                     i < rt.size() &&
-                     i < static_cast<size_t>(statements_written);
-                     ++i) {
-                    osession::RuntimeSample r;
-                    r.item         = meta.file_number;
-                    r.statement_id = static_cast<int>(i);
-                    r.cpu_us       = rt[i].cpu_ms * 1000;
-                    r.elapsed_us   = rt[i].elapsed_ms * 1000;
-                    r.reads        = rt[i].logical_reads + rt[i].physical_reads;
-                    r.writes       = rt[i].write_pages;
-                    r.row_count    = rt[i].row_count;
-                    out.add_runtime(r);
-                    ++rep.runtime_rows;
-                }
-            } catch (const std::exception&) {}
-
-            // Trace events: every event resolves to a deduped
-            // statement_id via trace_to_stmt_id. trace_pos still
-            // carries the original document-order index so callers
-            // can reconstruct chronology within a (item, statement)
-            // bucket. Waits attach by plan_handle → first trace's
-            // statement_id since waits live inside QueryStats /
-            // PlanData scopes rather than under a specific TraceRowEx.
-            std::unordered_map<std::string, int> ph_to_idx;
+            const auto parents = trace_parent_indices(td.traces);
+            std::unordered_map<std::string, int> unique_handle_statement;
+            std::vector<osession::TraceEvent> event_batch(1);
             for (size_t i = 0; i < td.traces.size(); ++i) {
                 const auto& m = td.traces[i];
+                osession::Statement st;
+                st.item = meta.file_number;
+                st.statement_id = static_cast<int>(i);
+                st.text = m.text;
+                st.object_name = m.object_name;
+                st.parent_object_id = m.object_id;
+                st.nest_level = m.nest_level;
+                st.line_number = m.line_number;
+                st.source_offset = m.offset_bytes;
+                st.trace_id = m.trace_id;
+                st.handle_sequence_id = m.handle_sequence_id;
+                st.plan_handle_hex = m.plan_handle_hex;
+                st.parent_statement_id = parents[i];
+                const int match = match_trace_to_plan(
+                    {m.text, m.object_id, m.offset_bytes, m.plan_handle_hex,
+                     m.handle_sequence_id, m.nest_level}, candidates);
+                if (match >= 0) {
+                    const auto& candidate = candidates[match];
+                    st.snapshot_idx = candidate.snapshot_idx;
+                    st.plan_statement_index = candidate.plan_statement_index;
+                    st.plan_id = plan_ids[st.snapshot_idx];
+                }
+                out.add_statement(st);
+                ++rep.statements;
+
+                osession::RuntimeSample runtime;
+                runtime.item = meta.file_number;
+                runtime.statement_id = st.statement_id;
+                runtime.cpu_us = m.cpu_us;
+                runtime.elapsed_us = m.duration_us;
+                runtime.reads = m.reads;
+                runtime.writes = m.writes;
+                runtime.row_count = m.row_count;
+                out.add_runtime(runtime);
+                ++rep.runtime_rows;
+
+                auto& event = event_batch.front();
+                event.item = meta.file_number;
+                event.statement_id = st.statement_id;
+                event.trace_pos = static_cast<int32_t>(i);
+                event.trace_id = m.trace_id;
+                event.handle_sequence_id = m.handle_sequence_id;
+                event.session_id = m.session_id;
+                event.request_id = m.request_id;
+                event.trace_server_id = m.trace_server_id;
+                event.cpu_us = m.cpu_us;
+                event.elapsed_us = m.duration_us;
+                event.udf_cpu_us = m.udf_cpu_us;
+                event.udf_elapsed_us = m.udf_duration_us;
+                event.reads = m.reads;
+                event.writes = m.writes;
+                event.row_count = m.row_count;
+                event.start_dt_raw = m.start_dt_raw;
+                event.end_dt_raw = m.end_dt_raw;
+                event.captured_start_dt_raw = m.captured_start_dt_raw;
+                event.captured_end_dt_raw = m.captured_end_dt_raw;
+                event.object_id = m.object_id;
+                event.nest_level = m.nest_level;
+                event.line_number = m.line_number;
+                event.offset_bytes = m.offset_bytes;
+                event.offset_end_bytes = m.offset_end_bytes;
+                out.add_trace_events(meta.file_number, st.statement_id, event_batch);
+                ++rep.trace_events;
+                if (m.object_id != 0 && !m.object_name.empty())
+                    out.add_object_name(m.object_id, m.object_name);
                 if (!m.plan_handle_hex.empty()) {
-                    ph_to_idx.emplace(m.plan_handle_hex,
-                                      trace_to_stmt_id[i]);
+                    auto inserted = unique_handle_statement.emplace(
+                        m.plan_handle_hex, st.statement_id);
+                    if (!inserted.second) inserted.first->second = -1;
                 }
             }
-            try {
-                std::unordered_map<int, std::vector<osession::TraceEvent>>
-                    bucket;
-                for (size_t i = 0; i < td.traces.size(); ++i) {
-                    const auto& m = td.traces[i];
-                    osession::TraceEvent ev;
-                    ev.item           = meta.file_number;
-                    ev.statement_id   = trace_to_stmt_id[i];
-                    ev.trace_pos      = static_cast<int32_t>(i);
-                    ev.cpu_us         = m.cpu_us;
-                    ev.elapsed_us     = m.duration_us;
-                    ev.udf_cpu_us     = m.udf_cpu_us;
-                    ev.udf_elapsed_us = m.udf_duration_us;
-                    ev.reads          = m.reads;
-                    ev.writes         = m.writes;
-                    ev.row_count      = m.row_count;
-                    ev.start_dt_raw   = m.start_dt_raw;
-                    ev.end_dt_raw     = m.end_dt_raw;
-                    ev.object_id      = m.object_id;
-                    ev.nest_level     = m.nest_level;
-                    ev.line_number    = m.line_number;
-                    ev.offset_bytes   = m.offset_bytes;
-                    if (m.object_id != 0 && !m.object_name.empty()) {
-                        out.add_object_name(m.object_id, m.object_name);
+
+            if (td.traces.empty()) {
+                // Estimated captures still retain the complete XML hierarchy.
+                // Liveexecution offsets can only identify a statement when
+                // unique across the entire item; no offset-sorted zip join.
+                std::unordered_map<int64_t, int> unique_offsets;
+                int next_statement_id = 0;
+                for (size_t b = 0; b < parsed.size(); ++b) {
+                    const int base = next_statement_id;
+                    for (size_t s = 0; s < parsed[b].statements.size(); ++s) {
+                        const auto& statement = parsed[b].statements[s];
+                        osession::Statement st;
+                        st.item = meta.file_number;
+                        st.statement_id = next_statement_id++;
+                        st.text = statement.text;
+                        st.plan_id = plan_ids[b];
+                        st.snapshot_idx = static_cast<int>(b);
+                        st.plan_statement_index = static_cast<int>(s);
+                        st.parent_object_id = statement.parent_object_id;
+                        st.source_offset = statement.statement_start_offset;
+                        if (statement.parent_statement_index >= 0)
+                            st.parent_statement_id = base + statement.parent_statement_index;
+                        if (b < td.plans.size()) {
+                            st.handle_sequence_id = td.plans[b].handle_sequence_id;
+                            st.plan_handle_hex = td.plans[b].plan_handle_hex;
+                            st.nest_level = td.plans[b].nest_level;
+                        }
+                        out.add_statement(st);
+                        ++rep.statements;
+                        if (st.source_offset >= 0 && !statement.structural) {
+                            auto inserted = unique_offsets.emplace(st.source_offset, st.statement_id);
+                            if (!inserted.second) inserted.first->second = -1;
+                        }
                     }
-                    bucket[ev.statement_id].push_back(std::move(ev));
-                    ++rep.trace_events;
                 }
-                for (auto& kv : bucket) {
-                    out.add_trace_events(meta.file_number, kv.first,
-                                         kv.second);
+                for (const auto& aggregate : read_pesession_runtime(in_path, meta.file_number)) {
+                    const auto found = unique_offsets.find(aggregate.statement_start_offset);
+                    if (found == unique_offsets.end() || found->second < 0) continue;
+                    osession::RuntimeSample runtime;
+                    runtime.item = meta.file_number;
+                    runtime.statement_id = found->second;
+                    runtime.cpu_us = aggregate.cpu_ms * 1000;
+                    runtime.elapsed_us = aggregate.elapsed_ms * 1000;
+                    runtime.reads = aggregate.logical_reads + aggregate.physical_reads;
+                    runtime.writes = aggregate.write_pages;
+                    runtime.row_count = aggregate.row_count;
+                    out.add_runtime(runtime);
+                    ++rep.runtime_rows;
                 }
-                for (const auto& w : td.waits) {
-                    int sid = -1;
-                    if (!w.parent_plan_handle_hex.empty()) {
-                        auto it = ph_to_idx.find(w.parent_plan_handle_hex);
-                        if (it != ph_to_idx.end()) sid = it->second;
-                    }
-                    osession::WaitAggregate ow;
-                    ow.item         = meta.file_number;
-                    ow.statement_id = sid;
-                    ow.wait_type    = w.wait_type;
-                    ow.duration_ms  = w.total_duration_ms;
-                    ow.signal_ms    = w.total_signal_ms;
-                    out.add_wait(ow);
-                    ++rep.waits;
-                }
-            } catch (const std::exception&) {}
+            }
+            for (const auto& wait : td.waits) {
+                osession::WaitAggregate ow;
+                ow.item = meta.file_number;
+                ow.statement_id = -1;
+                const auto match = unique_handle_statement.find(wait.parent_plan_handle_hex);
+                if (match != unique_handle_statement.end()) ow.statement_id = match->second;
+                ow.wait_type = wait.wait_type;
+                ow.duration_ms = wait.total_duration_ms;
+                ow.signal_ms = wait.total_signal_ms;
+                out.add_wait(ow);
+                ++rep.waits;
+            }
         }
         out.commit();
         // Bracket-close the File so the WAL is checkpointed back into
