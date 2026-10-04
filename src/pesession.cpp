@@ -11,11 +11,11 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
 
@@ -109,6 +109,32 @@ std::string extract_entry(mz_zip_archive& zip, const char* name) {
     return out;
 }
 
+// The one archive-entry reader. nullopt only when the archive lacks the
+// entry; an unreadable archive or entry throws PeSessionError.
+std::optional<std::string> read_entry(const std::string& path,
+                                      const std::string& name) {
+    ZipHandle zh(path);
+    if (!zh.open) {
+        throw PeSessionError("Not a valid ZIP / .pesession file: " + path);
+    }
+    if (mz_zip_reader_locate_file(&zh.z, name.c_str(), nullptr, 0) < 0) {
+        return std::nullopt;
+    }
+    return extract_entry(zh.z, name.c_str());
+}
+
+std::string item_entry_name(int file_number, const char* extension) {
+    return std::to_string(file_number) + extension;
+}
+
+// NRBF streams open with a SerializedStreamHeader record (type 0). Newer Plan
+// Explorer captures serialize entries as MessagePack instead, and synthetic
+// sessions may hold raw ShowPlanXML: neither carries NRBF data to decode.
+// Only a stream that is NRBF and fails to parse is corrupt.
+bool is_nrbf_stream(std::string_view blob) {
+    return !blob.empty() && blob.front() == '\0';
+}
+
 std::vector<std::string_view> extract_showplan_blocks(std::string_view blob) {
     std::vector<std::string_view> out;
     static constexpr std::string_view kOpen  = "<ShowPlanXML";
@@ -175,19 +201,13 @@ bool is_pesession_file(const std::string& path) {
 }
 
 std::vector<PeSessionMeta> read_pesession_index(const std::string& path) {
-    ZipHandle zh(path);
-    if (!zh.open) {
-        throw PeSessionError("Not a valid ZIP / .pesession file: " + path);
-    }
-    std::string meta_text;
-    try {
-        meta_text = extract_entry(zh.z, "meta.json");
-    } catch (PeSessionError&) {
+    const auto meta_text = read_entry(path, "meta.json");
+    if (!meta_text) {
         throw PeSessionError("meta.json not found. Not a Plan Explorer session");
     }
     nlohmann::json doc;
     try {
-        doc = nlohmann::json::parse(meta_text);
+        doc = nlohmann::json::parse(*meta_text);
     } catch (const nlohmann::json::parse_error& e) {
         throw PeSessionError(std::string("meta.json parse error: ") + e.what());
     }
@@ -671,64 +691,18 @@ private:
 
 }  // namespace
 
-std::vector<std::string> extract_pesession_xml_blocks(const std::string& path,
-                                                      int file_number) {
-    std::vector<std::string> out;
-    ZipHandle zh(path);
-    if (!zh.open) return out;
-    char fname[64];
-    std::snprintf(fname, sizeof(fname), "%d.queryanalysis", file_number);
-    int idx = mz_zip_reader_locate_file(&zh.z, fname, nullptr, 0);
-    if (idx < 0) return out;
-    std::string blob;
-    try { blob = extract_entry(zh.z, fname); }
-    catch (const PeSessionError&) { return out; }
-    auto views = extract_showplan_blocks(blob);
-    out.reserve(views.size());
-    for (auto& v : views) out.emplace_back(v);
-    return out;
-}
-
-SessionTraceData read_pesession_traces(const std::string& path, int file_number) {
-    ZipHandle zh(path);
-    if (!zh.open) return {};
-    char fname[64];
-    std::snprintf(fname, sizeof(fname), "%d.queryanalysis", file_number);
-    int idx = mz_zip_reader_locate_file(&zh.z, fname, nullptr, 0);
-    if (idx < 0) return {};
-    std::string blob;
-    try { blob = extract_entry(zh.z, fname); }
-    catch (const PeSessionError&) { return {}; }
-    TraceVisitor v;
-    try { nrbf::parse(blob, v); }
-    catch (const nrbf::ParseError&) {}
-    v.finish(blob);
-    return std::move(v.out);
-}
-
 std::vector<StatementRuntimeAgg> read_pesession_runtime(const std::string& path,
                                                         int file_number) {
     PE_ZONE_N("pesession::read_runtime");
-    ZipHandle zh(path);
-    if (!zh.open) return {};
-
-    char fname[64];
-    std::snprintf(fname, sizeof(fname), "%d.liveexecution", file_number);
-    int idx = mz_zip_reader_locate_file(&zh.z, fname, nullptr, 0);
-    if (idx < 0) return {};
-
-    std::string blob;
-    try {
-        blob = extract_entry(zh.z, fname);
-    } catch (const PeSessionError&) {
-        return {};
-    }
+    const std::string name = item_entry_name(file_number, ".liveexecution");
+    const auto blob = read_entry(path, name);
+    if (!blob || !is_nrbf_stream(*blob)) return {};
 
     RuntimeVisitor v;
     try {
-        nrbf::parse(blob, v);
-    } catch (const nrbf::ParseError&) {
-        return {};
+        nrbf::parse(*blob, v);
+    } catch (const nrbf::ParseError& e) {
+        throw PeSessionError(name + ": " + e.what());
     }
     v.finalize();
 
@@ -745,36 +719,21 @@ std::vector<StatementRuntimeAgg> read_pesession_runtime(const std::string& path,
 std::unique_ptr<showplan::Plan> read_pesession_item(const std::string& path,
                                                     int file_number,
                                                     int* out_xml_blocks) {
-    ZipHandle zh(path);
-    if (!zh.open) {
-        throw PeSessionError("Not a valid ZIP / .pesession file: " + path);
-    }
-    char fname[64];
-    std::snprintf(fname, sizeof(fname), "%d.queryanalysis", file_number);
-    std::string blob = extract_entry(zh.z, fname);
+    const std::string fname = item_entry_name(file_number, ".queryanalysis");
+    auto blob = read_entry(path, fname);
+    if (!blob) throw PeSessionError("Missing entry: " + fname);
 
-    auto blocks = extract_showplan_blocks(blob);
+    auto blocks = extract_showplan_blocks(*blob);
     if (out_xml_blocks) *out_xml_blocks = static_cast<int>(blocks.size());
     if (blocks.empty()) {
-        throw showplan::ParseError("No <ShowPlanXML> block found in " +
-                                   std::string(fname));
+        throw showplan::ParseError("No <ShowPlanXML> block found in " + fname);
     }
     auto merged = std::make_unique<showplan::Plan>();
     bool any_ok = false;
     std::string last_err;
     for (auto& block : blocks) {
         try {
-            auto p = showplan::parse_xml(block);
-            if (merged->server_version.empty())
-                merged->server_version = std::move(p.server_version);
-            if (merged->build.empty())
-                merged->build = std::move(p.build);
-            const int base = static_cast<int>(merged->statements.size());
-            for (auto& s : p.statements) {
-                if (s.parent_statement_index >= 0)
-                    s.parent_statement_index += base;
-                merged->statements.push_back(std::move(s));
-            }
+            showplan::append(*merged, showplan::parse_xml(block));
             any_ok = true;
         } catch (const showplan::ParseError& e) {
             last_err = e.what();
@@ -783,7 +742,7 @@ std::unique_ptr<showplan::Plan> read_pesession_item(const std::string& path,
     if (!any_ok) {
         throw showplan::ParseError(
             last_err.empty()
-                ? "No parseable plans inside " + std::string(fname)
+                ? "No parseable plans inside " + fname
                 : ("All blocks failed: " + last_err));
     }
     return merged;
@@ -906,39 +865,6 @@ private:
 
 }  // namespace
 
-PeSessionConnection read_pesession_connection_params(
-        const std::string& path, int file_number) {
-    PeSessionConnection out;
-    ZipHandle zh(path);
-    if (!zh.open) return out;
-    char fname[64];
-    std::snprintf(fname, sizeof(fname), "%d.queryanalysis", file_number);
-    std::string blob;
-    try { blob = extract_entry(zh.z, fname); }
-    catch (const PeSessionError&) { return out; }
-    if (blob.empty()) return out;
-    ConnectionParamsVisitor v;
-    try { nrbf::parse(blob, v); }
-    catch (const nrbf::ParseError&) { /* return whatever we got */ }
-    return std::move(v.result);
-}
-
-std::string read_pesession_batch_text(const std::string& path,
-                                      int file_number) {
-    ZipHandle zh(path);
-    if (!zh.open) return {};
-    char fname[64];
-    std::snprintf(fname, sizeof(fname), "%d.queryanalysis", file_number);
-    std::string blob;
-    try { blob = extract_entry(zh.z, fname); }
-    catch (const PeSessionError&) { return {}; }
-    if (blob.empty()) return {};
-    BatchTextVisitor v;
-    try { nrbf::parse(blob, v); }
-    catch (const nrbf::ParseError&) { return std::move(v.result); }
-    return std::move(v.result);
-}
-
 namespace {
 
 // Picks the QueryAnalyzerInput.IndexAnalyzerResultsGz byte-array out of
@@ -985,30 +911,9 @@ private:
 
 }  // namespace
 
-std::string read_pesession_index_analyzer_gz(const std::string& path,
-                                              int file_number) {
-    ZipHandle zh(path);
-    if (!zh.open) return {};
-    char fname[64];
-    std::snprintf(fname, sizeof(fname), "%d.queryanalysis", file_number);
-    std::string blob;
-    try { blob = extract_entry(zh.z, fname); }
-    catch (const PeSessionError&) { return {}; }
-    if (blob.empty()) return {};
-    IndexAnalyzerBlobVisitor v;
-    try { nrbf::parse(blob, v); }
-    catch (const nrbf::ParseError&) { return std::move(v.blob); }
-    return std::move(v.blob);
-}
-
-std::string read_pesession_queryanalysis_blob(const std::string& path,
-                                               int file_number) {
-    ZipHandle zh(path);
-    if (!zh.open) return {};
-    char fname[64];
-    std::snprintf(fname, sizeof(fname), "%d.queryanalysis", file_number);
-    try { return extract_entry(zh.z, fname); }
-    catch (const PeSessionError&) { return {}; }
+std::optional<std::string> read_pesession_queryanalysis_blob(const std::string& path,
+                                                              int file_number) {
+    return read_entry(path, item_entry_name(file_number, ".queryanalysis"));
 }
 
 std::vector<std::string> scan_showplan_blocks(std::string_view blob) {
@@ -1022,8 +927,9 @@ std::vector<std::string> scan_showplan_blocks(std::string_view blob) {
 
 PeSessionItemPayload parse_pesession_queryanalysis(std::string_view blob) {
     PE_ZONE_N("pesession::parse_queryanalysis");
-    // One parse, four visitors: replaces four separate extract+parse passes.
     PeSessionItemPayload out;
+    if (!is_nrbf_stream(blob)) return out;
+    // One parse feeds all four visitors.
     TraceVisitor             trace;
     ConnectionParamsVisitor  conn;
     BatchTextVisitor         batch;
@@ -1035,8 +941,8 @@ PeSessionItemPayload parse_pesession_queryanalysis(std::string_view blob) {
     multi.add(index);
     try {
         nrbf::parse(blob, multi);
-    } catch (const nrbf::ParseError&) {
-        // Per-visitor contract: swallow parse errors, keep what was captured.
+    } catch (const nrbf::ParseError& e) {
+        throw PeSessionError(std::string("queryanalysis: ") + e.what());
     }
     trace.finish(blob);
     out.traces            = std::move(trace.out);
@@ -1048,10 +954,10 @@ PeSessionItemPayload parse_pesession_queryanalysis(std::string_view blob) {
 
 PeSessionItemPayload read_pesession_item_payload(const std::string& path,
                                                   int file_number) {
-    std::string blob = read_pesession_queryanalysis_blob(path, file_number);
-    if (blob.empty()) return {};
-    PeSessionItemPayload out = parse_pesession_queryanalysis(blob);
-    out.showplan_xml_blocks = scan_showplan_blocks(blob);
+    const auto blob = read_pesession_queryanalysis_blob(path, file_number);
+    if (!blob) return {};
+    PeSessionItemPayload out = parse_pesession_queryanalysis(*blob);
+    out.showplan_xml_blocks = scan_showplan_blocks(*blob);
     return out;
 }
 

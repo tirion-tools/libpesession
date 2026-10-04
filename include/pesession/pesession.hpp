@@ -3,6 +3,7 @@
 #include <showplan/showplan.hpp>
 
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -10,8 +11,7 @@
 
 namespace pesession {
 
-// Metadata for a single captured session item, drawn from meta.json plus
-// what the showplan XML inside its .queryanalysis blob can tell us.
+// Metadata for a single captured session item, drawn from meta.json.
 struct PeSessionMeta {
     int file_number = 0;
     std::string instance;       // hostname / SQL instance
@@ -22,7 +22,6 @@ struct PeSessionMeta {
     std::string comments;
     int64_t actual_rows = 0;
     char plan_type = '?';       // 'E' = estimated, 'A' = actual
-    int xml_block_count = 0;    // distinct <ShowPlanXML> blocks observed
 };
 
 class PeSessionError : public std::runtime_error {
@@ -32,9 +31,7 @@ public:
 
 bool is_pesession_file(const std::string& path);
 
-// Decode meta.json. No .queryanalysis is extracted. Returned items
-// carry no xml_block_count yet; that field gets populated by
-// read_pesession_item.
+// Decode meta.json. No .queryanalysis is extracted.
 std::vector<PeSessionMeta> read_pesession_index(const std::string& path);
 
 // Lazily extract and parse a single item by file_number. The ZIP is opened
@@ -58,11 +55,6 @@ struct PeSessionConnection {
     bool use_integrated_security = false;
 };
 
-[[deprecated("Use read_pesession_item_payload, which extracts and parses "
-             "the queryanalysis blob once for all four consumers.")]]
-PeSessionConnection read_pesession_connection_params(const std::string& path,
-                                                     int file_number);
-
 // Aggregated per-statement runtime metrics keyed by StatementStartOffset.
 struct StatementRuntimeAgg {
     int64_t statement_start_offset = -1;
@@ -80,7 +72,9 @@ struct StatementRuntimeAgg {
 // Reads the matching `{file_number}.liveexecution` if present and walks
 // every PlanQueryProfileAggregate, aggregating per-StatementStartOffset.
 // Returns the aggregates sorted by statement_start_offset ascending. If
-// no .liveexecution entry exists, returns an empty vector (no throw).
+// no .liveexecution entry exists, or it is not an NRBF stream (newer
+// MessagePack captures), returns an empty vector. Throws PeSessionError
+// when the archive or entry is unreadable or the NRBF stream is corrupt.
 std::vector<StatementRuntimeAgg> read_pesession_runtime(const std::string& path,
                                                         int file_number);
 
@@ -152,43 +146,12 @@ struct SessionTraceData {
     std::vector<PlanMetadata> plans;
 };
 
-// Parses the .queryanalysis entry's NRBF payload (silently returns an
-// empty SessionTraceData if the entry is missing or the parse fails).
-[[deprecated("Use read_pesession_item_payload, which extracts and parses "
-             "the queryanalysis blob once for all four consumers.")]]
-SessionTraceData read_pesession_traces(const std::string& path,
-                                       int file_number);
-
-// Returns every `<ShowPlanXML>...</ShowPlanXML>` substring found in the
-// item's .queryanalysis blob, in document order. Each entry is a
-// standalone, parseable XML string suitable for storing directly in an
-// osession `plans` row. Returns an empty vector when the item is absent
-// or has no embedded plans.
-[[deprecated("Use read_pesession_item_payload, which extracts the "
-             "queryanalysis blob once for all four consumers + the "
-             "ShowPlanXML substring scan.")]]
-std::vector<std::string> extract_pesession_xml_blocks(const std::string& path,
-                                                      int file_number);
-
-// Batch SQL the user submitted for this item. Sourced from
-// QueryAnalyzerContext.traceRowText. Includes GO separators, DBCC
-// lines, comments. Empty when traceRowText isn't present.
-[[deprecated("Use read_pesession_item_payload, which extracts and parses "
-             "the queryanalysis blob once for all four consumers.")]]
-std::string read_pesession_batch_text(const std::string& path,
-                                      int file_number);
-
-// Raw gzipped JSON from QueryAnalyzerInput.IndexAnalyzerResultsGz.
-// Caller decompresses on demand. Empty when no analyzer payload.
-[[deprecated("Use read_pesession_item_payload, which extracts and parses "
-             "the queryanalysis blob once for all four consumers.")]]
-std::string read_pesession_index_analyzer_gz(const std::string& path,
-                                              int file_number);
-
-// Fused single-pass read of one item's .queryanalysis blob, replacing the
-// four deprecated readers above: opens the archive once, extracts once, and
-// runs one nrbf::parse via MultiVisitor. No throw: fields are empty when the
-// item is absent or unreadable, and NRBF parse errors are absorbed.
+// Fused single-pass read of one item's .queryanalysis blob: opens the archive
+// once, extracts once, and runs one nrbf::parse via MultiVisitor. Fields are
+// empty when the archive has no entry for the item; an entry that is not an
+// NRBF stream (newer MessagePack captures, raw ShowPlanXML) yields only its
+// ShowPlanXML blocks. Throws PeSessionError when the archive or entry is
+// unreadable or its NRBF stream does not parse.
 struct PeSessionItemPayload {
     std::vector<std::string> showplan_xml_blocks;
     SessionTraceData         traces;
@@ -204,8 +167,10 @@ PeSessionItemPayload read_pesession_item_payload(const std::string& path,
 // is just their composition. A caller that wants the plan before the rest
 // extracts the blob once, scans it for ShowPlanXML to render, then parses the
 // NRBF on a worker, reusing the same blob (no second decompress).
-std::string read_pesession_queryanalysis_blob(const std::string& path,
-                                               int file_number);
+// read_pesession_queryanalysis_blob returns nullopt only when the archive has
+// no entry for the item; parse_pesession_queryanalysis throws on corrupt NRBF.
+std::optional<std::string> read_pesession_queryanalysis_blob(const std::string& path,
+                                                              int file_number);
 std::vector<std::string> scan_showplan_blocks(std::string_view blob);
 PeSessionItemPayload parse_pesession_queryanalysis(std::string_view blob);
 

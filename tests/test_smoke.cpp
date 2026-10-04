@@ -1,3 +1,4 @@
+#include "pesession/correlation.hpp"
 #include "pesession/pesession.hpp"
 #include "pesession/pesession_to_osession.hpp"
 
@@ -76,7 +77,7 @@ const std::vector<Invocation> invocations{
     {10, 101, 2, 1, 100}, {20, 0, 1, 1, 200},
     {15, 101, 2, 2, 150}, {25, 0, 1, 2, 250},
     {50, 101, 2, 1, 500}, {60, 0, 1, 1, 600}};
-std::string fixture() {
+std::string fixture(bool unreadable_first_plan = false) {
     std::string out(1, '\0'); // SerializedStreamHeader
     le(out, 1, 4); le(out, uint32_t(-1), 4); le(out, 1, 4); le(out, 0, 4);
     out.push_back(12); le(out, 1, 4); text(out, "Fixture");
@@ -106,7 +107,8 @@ std::string fixture() {
             reference("ObjectName", invocation.module == 202 ? 703 : 702)});
     }
     // Definitions intentionally do not follow PlanData or completion order.
-    string_object(out, 602, plan_xml(202));
+    string_object(out, 602, unreadable_first_plan ? "<ShowPlanXML><BatchSequence></ShowPlanXML>"
+                                                  : plan_xml(202));
     string_object(out, 601, plan_xml(101));
     string_object(out, 700, "SELECT 1");
     string_object(out, 701, "EXEC p");
@@ -166,10 +168,114 @@ void write_archive(const std::filesystem::path& path, const std::string& blob) {
     CHECK(mz_zip_writer_finalize_archive(&zip));
     CHECK(mz_zip_writer_end(&zip));
 }
+std::vector<pesession::TraceOrderKey> order_keys(const std::vector<pesession::TraceMetrics>& traces) {
+    std::vector<pesession::TraceOrderKey> keys;
+    for (const auto& t : traces)
+        keys.push_back({t.trace_id, t.nest_level, t.start_dt_raw, t.end_dt_raw,
+                        t.session_id, t.request_id, t.trace_server_id});
+    return keys;
+}
+// Corrupt, truncated or unparseable content is an error, never an empty item.
+// Only an entry the archive does not contain is absent data.
+void check_read_failures() {
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto input = dir / "pesession_read_failure.pesession";
+    const auto output = dir / "pesession_read_failure.osession";
+    const auto convert_error = [&] {
+        const auto report = pesession::convert_pesession_to_osession(input.string(), output.string());
+        return report.error;
+    };
+    const auto payload_throws = [&] {
+        try { (void)pesession::read_pesession_item_payload(input.string(), 1); }
+        catch (const pesession::PeSessionError&) { return true; }
+        return false;
+    };
+
+    auto truncated = fixture();
+    truncated.resize(truncated.size() / 2);
+    write_archive(input, truncated);
+    CHECK(payload_throws());
+    CHECK(convert_error().find("item 1") != std::string::npos);
+    CHECK(!std::filesystem::exists(output));
+
+    // An unreadable plan snapshot is skipped with a warning: the other
+    // plans convert and its statements stay as text-only rows.
+    write_archive(input, fixture(true));
+    CHECK(!payload_throws());
+    {
+        const auto report = pesession::convert_pesession_to_osession(input.string(), output.string());
+        CHECK(report.error.empty() && report.blocks == 2);
+        CHECK(report.statements == static_cast<int>(invocations.size()));
+        CHECK(report.warnings.size() == 1);
+        CHECK(report.warnings[0].rfind("Item 1: 1 plan snapshot could not be read and was skipped (", 0) == 0);
+        const auto file = osession::File::open_read(output.string());
+        const auto statements = file.statements(1);
+        CHECK(statements.size() == invocations.size());
+        for (size_t i = 0; i < invocations.size(); ++i) {
+            CHECK(statements[i].text == (invocations[i].module ? "SELECT 1" : "EXEC p"));
+            CHECK(statements[i].snapshot_idx == (invocations[i].module == 101 ? 1 : -1));
+            CHECK((statements[i].plan_id != 0) == (invocations[i].module == 101));
+        }
+    }
+
+    {
+        // Deflate stream that cannot inflate to the declared size.
+        mz_zip_archive zip{};
+        CHECK(mz_zip_writer_init_file(&zip, input.string().c_str(), 0));
+        const std::string meta = "{\"PlanExplorerSessionItemMetadataItems\":[{\"FileNumber\":1}]}";
+        CHECK(mz_zip_writer_add_mem(&zip, "meta.json", meta.data(), meta.size(), MZ_DEFAULT_COMPRESSION));
+        const std::string garbage(64, '\xff');
+        CHECK(mz_zip_writer_add_mem_ex(&zip, "1.queryanalysis", garbage.data(), garbage.size(), nullptr, 0,
+                                       MZ_ZIP_FLAG_COMPRESSED_DATA, 4096, 0));
+        CHECK(mz_zip_writer_finalize_archive(&zip));
+        CHECK(mz_zip_writer_end(&zip));
+    }
+    CHECK(payload_throws());
+    CHECK(!convert_error().empty());
+
+    {
+        // Non-NRBF entries (raw ShowPlanXML; MessagePack from newer Plan
+        // Explorer) hold no NRBF data to decode; their plans still convert.
+        mz_zip_archive zip{};
+        CHECK(mz_zip_writer_init_file(&zip, input.string().c_str(), 0));
+        const std::string meta = "{\"PlanExplorerSessionItemMetadataItems\":[{\"FileNumber\":1}]}";
+        const std::string xml = plan_xml(101);
+        const std::string msgpack = "\x82\xafSampleFrequency\x01";
+        CHECK(mz_zip_writer_add_mem(&zip, "meta.json", meta.data(), meta.size(), MZ_DEFAULT_COMPRESSION));
+        CHECK(mz_zip_writer_add_mem(&zip, "1.queryanalysis", xml.data(), xml.size(), MZ_DEFAULT_COMPRESSION));
+        CHECK(mz_zip_writer_add_mem(&zip, "1.liveexecution", msgpack.data(), msgpack.size(), MZ_DEFAULT_COMPRESSION));
+        CHECK(mz_zip_writer_finalize_archive(&zip));
+        CHECK(mz_zip_writer_end(&zip));
+    }
+    CHECK(pesession::read_pesession_item_payload(input.string(), 1).showplan_xml_blocks.size() == 1);
+    CHECK(pesession::read_pesession_runtime(input.string(), 1).empty());
+    {
+        const auto report = pesession::convert_pesession_to_osession(input.string(), output.string());
+        CHECK(report.error.empty() && report.blocks == 1 && report.statements == 1);
+    }
+
+    {
+        // An index item without .queryanalysis or .liveexecution entries.
+        mz_zip_archive zip{};
+        CHECK(mz_zip_writer_init_file(&zip, input.string().c_str(), 0));
+        const std::string meta = "{\"PlanExplorerSessionItemMetadataItems\":[{\"FileNumber\":1}]}";
+        CHECK(mz_zip_writer_add_mem(&zip, "meta.json", meta.data(), meta.size(), MZ_DEFAULT_COMPRESSION));
+        CHECK(mz_zip_writer_finalize_archive(&zip));
+        CHECK(mz_zip_writer_end(&zip));
+    }
+    CHECK(!payload_throws());
+    CHECK(pesession::read_pesession_runtime(input.string(), 1).empty());
+    const auto report = pesession::convert_pesession_to_osession(input.string(), output.string());
+    CHECK(report.error.empty() && report.items == 1 && report.blocks == 0 && report.statements == 0);
+
+    std::filesystem::remove(input);
+    std::filesystem::remove(output);
+}
 } // namespace
 
 int main() {
     check_trace_metric_units();
+    check_read_failures();
     const auto blob = fixture();
     const auto payload = pesession::parse_pesession_queryanalysis(blob);
     CHECK(payload.traces.traces.size() == invocations.size());
@@ -178,30 +284,30 @@ int main() {
     CHECK(payload.traces.plans[1].handle_sequence_id == 11);
     CHECK(payload.traces.plans[0].plan_handle_hex == std::string(128, '2'));
     const std::vector<int> expected_parents{1, -1, 3, -1, 5, -1, 7, -1};
-    CHECK(pesession::trace_parent_indices(payload.traces.traces) == expected_parents);
+    CHECK(pesession::trace_parent_indices(order_keys(payload.traces.traces)) == expected_parents);
 
     auto one = showplan::parse_xml(plan_xml(101));
     auto two = showplan::parse_xml(plan_xml(202));
     std::vector<pesession::PlanMatchCandidate> candidates{
-        {&one.statements[0], nullptr, 0, 0}, {&two.statements[0], nullptr, 1, 0}};
-    CHECK(pesession::match_trace_to_plan({" SELECT 1\n", 202, 20}, candidates) == 1);
-    CHECK(pesession::match_trace_to_plan({"SELECT 1", 0, 20}, candidates) == -1);
-    CHECK(pesession::match_trace_to_plan({"SELECT 1", 202, 22}, candidates) == -1);
+        {&one.statements[0], 0, 0}, {&two.statements[0], 1, 0}};
+    const auto match = [&](const pesession::TraceMatchKey& trace) {
+        return pesession::PlanMatchIndex(candidates).match(trace);
+    };
+    CHECK(match({" SELECT 1\n", 202, 20}) == 1);
+    CHECK(match({"SELECT 1", 0, 20}) == -1);
+    CHECK(match({"SELECT 1", 202, 22}) == -1);
+    CHECK(match({"SELECT 2", 202, 20}) == -1); // another text never matches
     candidates.push_back(candidates[1]);
-    CHECK(pesession::match_trace_to_plan({"SELECT 1", 202, 20}, candidates) == -1);
-    pesession::PlanMetadata negative_sequence;
-    negative_sequence.handle_sequence_id = -4;
-    pesession::PlanMetadata positive_sequence;
-    positive_sequence.handle_sequence_id = 22;
-    candidates[0].metadata = &negative_sequence;
-    candidates[1].metadata = &positive_sequence;
-    candidates[2].metadata = &positive_sequence;
-    CHECK(pesession::match_trace_to_plan({"SELECT 1", 0, 20, {}, -4}, candidates) == 0);
+    CHECK(match({"SELECT 1", 202, 20}) == -1);
+    candidates[0].handle_sequence_id = -4;
+    candidates[1].handle_sequence_id = 22;
+    candidates[2].handle_sequence_id = 22;
+    CHECK(match({"SELECT 1", 0, 20, {}, -4}) == 0);
 
-    auto unknown = payload.traces.traces;
+    auto unknown = order_keys(payload.traces.traces);
     for (auto& trace : unknown) trace.trace_id = -1;
     CHECK(pesession::trace_parent_indices(unknown) == std::vector<int>(invocations.size(), -1));
-    auto clock_skew = payload.traces.traces;
+    auto clock_skew = order_keys(payload.traces.traces);
     for (auto& trace : clock_skew) {
         trace.start_dt_raw = 1000;
         trace.end_dt_raw = 2000;
@@ -215,21 +321,16 @@ int main() {
         unknown[i].start_dt_raw = 1;
         unknown[i].end_dt_raw = 100 + invocations[i].id;
     }
-    // Deliberately contradict UTC completion/containment using display clocks.
-    // Only canonical clocks may supply ancestry when IDs are unavailable.
-    unknown[0].captured_start_dt_raw = captured_start - 100;
-    unknown[0].captured_end_dt_raw = captured_end + 1000;
-    unknown[1].captured_start_dt_raw = captured_start;
-    unknown[1].captured_end_dt_raw = captured_end;
+    // Without IDs, unique UTC completion times plus containment give ancestry.
     CHECK(pesession::trace_parent_indices(unknown) == expected_parents);
     unknown[1].start_dt_raw = 2;
     auto disjoint_parents = expected_parents;
     disjoint_parents[0] = -1;
     CHECK(pesession::trace_parent_indices(unknown) == disjoint_parents);
-    auto other_server = payload.traces.traces;
-    other_server[0].trace_server_id = 4;
+    auto other_server = order_keys(payload.traces.traces);
+    other_server[0].server_scope = 4;
     CHECK(pesession::trace_parent_indices(other_server)[0] == -1);
-    auto other_session = payload.traces.traces;
+    auto other_session = order_keys(payload.traces.traces);
     other_session[0].session_id = 8;
     CHECK(pesession::trace_parent_indices(other_session)[0] == -1);
 
@@ -242,7 +343,7 @@ int main() {
     CHECK(report.trace_events == static_cast<int>(invocations.size()));
     CHECK(report.runtime_rows == static_cast<int>(invocations.size()));
     {
-        osession::File file(output.string(), osession::File::Mode::Read);
+        const auto file = osession::File::open_read(output.string());
         const auto statements = file.statements(1);
         CHECK(statements.size() == invocations.size());
         for (size_t i = 0; i < invocations.size(); ++i) {
@@ -284,6 +385,10 @@ int main() {
         CHECK(file.plan_snapshot_xml(snapshots[statements[0].snapshot_idx].snapshot_id) == plan_xml(202));
         CHECK(file.plan_snapshot_xml(snapshots[statements[2].snapshot_idx].snapshot_id) == plan_xml(101));
     }
+    // The read-only open above must not leave sidecars: the published file is
+    // standalone, so it can be shared or replaced without stale -wal/-shm files.
+    for (const char* suffix : {"-wal", "-shm"})
+        CHECK(!std::filesystem::exists(output.string() + suffix));
     std::filesystem::remove(input);
     std::filesystem::remove(output);
     std::puts("pesession invocation round-trip OK");

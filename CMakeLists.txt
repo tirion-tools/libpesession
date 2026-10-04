@@ -83,10 +83,10 @@ if(NOT TARGET miniz)
         "libpesession out of context, add miniz to your tree.")
 endif()
 
-# ── Library ────────────────────────────────────────────────────────
+# ── Libraries ──────────────────────────────────────────────────────
+# pesession: the .pesession format reader.
 add_library(pesession STATIC
     src/pesession.cpp
-    src/pesession_to_osession.cpp
     src/file_view.cpp
 )
 add_library(pesession::pesession ALIAS pesession)
@@ -99,25 +99,57 @@ target_include_directories(pesession
 target_link_libraries(pesession
     PUBLIC
         showplan::showplan
-        osession::osession
     PRIVATE
         nrbf::nrbf
         nlohmann_json::nlohmann_json
         miniz
         libdeflate::libdeflate_static
 )
-target_compile_features(pesession PUBLIC cxx_std_17)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(pesession PRIVATE
-        -Wall -Wextra -Wno-unused-parameter
-    )
-endif()
+
+# pesession_correlation: statement correlation policy (trace -> plan
+# matching, completion-order parents) for every capture source.
+add_library(pesession_correlation STATIC
+    src/correlation.cpp
+)
+add_library(pesession::correlation ALIAS pesession_correlation)
+target_include_directories(pesession_correlation
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+)
+target_link_libraries(pesession_correlation
+    PUBLIC
+        showplan::showplan
+    PRIVATE
+        osession::osession
+)
+
+# pesession_convert: .pesession -> .osession row mapping and converter.
+add_library(pesession_convert STATIC
+    src/pesession_to_osession.cpp
+)
+add_library(pesession::convert ALIAS pesession_convert)
+target_link_libraries(pesession_convert
+    PUBLIC
+        pesession
+        pesession_correlation
+        osession::osession
+)
+
+foreach(target pesession pesession_correlation pesession_convert)
+    target_compile_features(${target} PUBLIC cxx_std_17)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE
+            -Wall -Wextra -Wno-unused-parameter
+        )
+    endif()
+endforeach()
 
 # ── Tests + CLI tools ──────────────────────────────────────────────
 if(PESESSION_BUILD_TESTS)
     enable_testing()
     add_executable(pesession_smoke tests/test_smoke.cpp)
-    target_link_libraries(pesession_smoke PRIVATE pesession miniz)
+    target_link_libraries(pesession_smoke PRIVATE pesession_convert miniz)
     add_test(NAME pesession_smoke COMMAND pesession_smoke)
 
     # Not wired to ctest. Run manually with a .pesession + file_number
@@ -131,7 +163,7 @@ if(PESESSION_INSTALL)
     # in repos that don't ship export configs. The intended
     # integration path is add_subdirectory().
     include(GNUInstallDirs)
-    install(TARGETS pesession
+    install(TARGETS pesession pesession_correlation pesession_convert
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     )
     install(DIRECTORY include/

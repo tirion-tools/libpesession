@@ -66,14 +66,15 @@ int main(int argc, char** argv) {
     for (int i = 0; i < runs; ++i) {
         Sample s;
         auto t0 = clk::now();
-        std::string blob =
+        const auto entry =
             pesession::read_pesession_queryanalysis_blob(path, fn);
         s.extract_ms = ms_since(t0);
-        if (blob.empty()) {
+        if (!entry) {
             std::fprintf(stderr, "item %d not found in %s\n",
                          fn, path.c_str());
             return 1;
         }
+        const std::string& blob = *entry;
 
         auto t1 = clk::now();
         auto xmls = pesession::scan_showplan_blocks(blob);
